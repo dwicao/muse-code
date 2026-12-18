@@ -7,16 +7,32 @@ on:
   release:
     types: [published, prereleased]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: check upstream and print diff, do not commit or build'
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    - cron: '17 6 * * 1'
 
-permissions:
-  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  archlinux:
-    name: Build Arch Linux Pacman Package
+  check-update:
+    name: Check for upstream update
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      needs_build: ${{ steps.check.outputs.needs_build }}
+      tag: ${{ steps.check.outputs.tag }}
+      realver: ${{ steps.check.outputs.realver }}
     steps:
       - name: Install dependencies
         run: |
@@ -26,6 +42,130 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
+
+      - name: Check for upstream update
+        id: check
+        env:
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          read_ver() { grep -E "^$1=" PKGBUILD | cut -d= -f2- | tr -d "\"'"; }
+          PKGVER=$(read_ver pkgver)
+          PKGREL=$(read_ver pkgrel)
+          TAG="v${PKGVER}-${PKGREL}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "realver=$(read_ver _realver)" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_EVENT_NAME}" != "schedule" ] && [ "${DRY_RUN}" != "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+            echo "Passthrough mode (${GITHUB_EVENT_NAME}): building current ref unchanged."
+            exit 0
+          fi
+          # Mirror update.sh: query official channel + manifest, rewrite PKGBUILD.
+          CHANNEL_URL="https://api.meta.ai/muse-code/channels/muse-stable"
+          CHANNEL_DATA=$(curl -fsSL "${CHANNEL_URL}")
+          REALVER=$(echo "${CHANNEL_DATA}" | jq -r '.version')
+          MANIFEST_URL=$(echo "${CHANNEL_DATA}" | jq -r '.manifest_url')
+          MANIFEST_DATA=$(curl -fsSL "${MANIFEST_URL}")
+          SHA256_X86=$(echo "${MANIFEST_DATA}" | jq -r '.artifacts.x86_linux.checksum')
+          SHA256_ARM=$(echo "${MANIFEST_DATA}" | jq -r '.artifacts.aarch64_linux.checksum')
+          NEW_PKGVER=$(echo "${REALVER}" | sed 's/-R/\.r/g')
+          echo "Upstream: ${REALVER} (pkgver ${NEW_PKGVER})"
+          rewrite_array() {
+            python3 - "$1" "$2" <<'PYEOF'
+          import re, sys
+          var, newline = sys.argv[1], sys.argv[2]
+          src = open('PKGBUILD').read()
+          pat = re.compile(r'^%s=\(.*?\)' % re.escape(var), re.M | re.S)
+          src2, n = pat.subn(newline, src, count=1)
+          assert n == 1, var
+          open('PKGBUILD', 'w').write(src2)
+          PYEOF
+          }
+          sed -i "s/^_realver=.*/_realver=\"${REALVER}\"/" PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${NEW_PKGVER}/" PKGBUILD
+          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
+          SHA256_WRAPPER=$(sha256sum muse.sh | cut -d' ' -f1)
+          SHA256_SESSION=$(sha256sum muse-session | cut -d' ' -f1)
+          SHA256_MCP=$(sha256sum muse-mcp | cut -d' ' -f1)
+          SHA256_STATS=$(sha256sum muse-stats | cut -d' ' -f1)
+          rewrite_array "sha256sums" "sha256sums=('${SHA256_WRAPPER}' '${SHA256_SESSION}' '${SHA256_MCP}' '${SHA256_STATS}')"
+          rewrite_array "sha256sums_x86_64" "sha256sums_x86_64=('${SHA256_X86}')"
+          rewrite_array "sha256sums_aarch64" "sha256sums_aarch64=('${SHA256_ARM}')"
+          id builder 2>/dev/null || useradd -m builder
+          su builder -c "cd ${GITHUB_WORKSPACE} && makepkg --printsrcinfo" > .SRCINFO.tmp
+          mv .SRCINFO.tmp .SRCINFO
+          PKGVER=$(read_ver pkgver)
+          PKGREL=$(read_ver pkgrel)
+          TAG="v${PKGVER}-${PKGREL}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "realver=${REALVER}" >> "$GITHUB_OUTPUT"
+          if git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${TOKEN}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")
+            if [ "${CODE}" = "200" ]; then
+              echo "needs_build=false" >> "$GITHUB_OUTPUT"
+              echo "Already at ${REALVER}; Release ${TAG} exists. Nothing to do."
+            else
+              echo "needs_build=true" >> "$GITHUB_OUTPUT"
+              echo "Already at ${REALVER} but Release ${TAG} missing (HTTP ${CODE}); rebuilding."
+            fi
+            LAST=$(git log -1 --format=%ct)
+            AGE_DAYS=$(( ($(date +%s) - LAST) / 86400 ))
+            if [ "${DRY_RUN}" != "true" ] && [ "${AGE_DAYS}" -gt 50 ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit --allow-empty -m "chore: keep weekly schedule alive"
+              git push origin HEAD:main
+              echo "Keep-alive commit pushed (last activity ${AGE_DAYS}d ago)."
+            fi
+            exit 0
+          fi
+          echo "=== Proposed diff ==="
+          git diff
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+            echo "Dry run: not committing."
+            exit 0
+          fi
+          EXTRA=$(git diff --name-only | grep -vx -e PKGBUILD -e .SRCINFO || true)
+          if [ -n "${EXTRA}" ]; then
+            echo "Unexpected files changed: ${EXTRA}" >&2
+            exit 1
+          fi
+          python3 -m unittest discover -s tests
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          git commit -m "Update to ${REALVER}"
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "needs_build=true" >> "$GITHUB_OUTPUT"
+          echo "Bumped to ${REALVER} and pushed to main."
+
+  archlinux:
+    name: Build Arch Linux Pacman Package
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    needs: [check-update]
+    if: ${{ needs.check-update.outputs.needs_build == 'true' || (github.event_name != 'schedule' && inputs.dry_run != true) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm base-devel git python ca-certificates curl jq
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'main' || '' }}
           fetch-depth: 0
 
       - name: Build pacman package
@@ -44,10 +184,15 @@ jobs:
   termux:
     name: Build Termux Android (aarch64) Package
     runs-on: ubuntu-latest
+    needs: [check-update]
+    if: ${{ needs.check-update.outputs.needs_build == 'true' || (github.event_name != 'schedule' && inputs.dry_run != true) }}
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'schedule' && 'main' || '' }}
           fetch-depth: 0
 
       - name: Build Termux .deb package
@@ -62,9 +207,11 @@ jobs:
 
   release:
     name: Publish Release Assets
-    needs: [archlinux, termux]
+    needs: [check-update, archlinux, termux]
     runs-on: ubuntu-latest
-    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'schedule' && needs.check-update.outputs.needs_build == 'true') }}
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -78,6 +225,7 @@ jobs:
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.check-update.outputs.tag }}
           files: |
             release-assets/*.pkg.tar.zst
             release-assets/*.deb

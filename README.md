@@ -137,6 +137,9 @@ Build the `.deb` archive on any Linux x86_64 or aarch64 workstation:
 # Generated deb will be in dist/
 ```
 
+#### Automated Weekly Updates (GitHub Actions)
+The release workflow runs weekly (Mondays 06:17 UTC). It checks the official `muse-stable` channel; when a new upstream version exists it bumps `PKGBUILD`/`.SRCINFO`, commits the update, and builds + publishes a GitHub Release in the same run. Manual runs support a `dry_run` input that only previews the proposed diff without committing or building.
+
 ---
 
 ## 🚀 Quick Start & Usage
